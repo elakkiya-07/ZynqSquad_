@@ -1,0 +1,10 @@
+Vivado xsim, behavioral simulation of tb_tile_gate (console output as recorded)
+
+run all
+  kept 134, dropped 66 (expected dropped 66)
+  reference vs golden_decisions.txt mismatches: 0
+T3: cloud-only rule
+  kept 145, dropped 55 (expected dropped 55)
+T4: edge, 45876 cloud pixels -> discard, 45875 -> keep
+PASS: all tests passed (T1-T5)
+$finish called at time : 263454930 ns
