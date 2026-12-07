@@ -1,25 +1,51 @@
 # Real-Time On-Board Cloud/Ocean Filtering on a Low-Cost FPGA
 
-**Team ZynqSquad · VConnecTech Engineering Marathon 2026 · Track: FPGA Design**
-Elakkiya K (Lead), M Mohith Chander, Aruna Devi K, Aishwwarya G, Sai Aditiyaa R S — R.M.K. Engineering College
+**Team ZynqSquad (M2026-157) · VConnecTech Engineering Marathon 2026 · Track: FPGA Design**
+Elakkiya K (Lead), M Mohith Chandar, Aishwwarya G, Sai Aditiyaa R S, Aruna Devi K, R.M.K. Engineering College
 
 An on-board filter for Earth-observation satellites. Every pixel of a 256 × 256 multispectral tile is labelled
-**cloud**, **water** or **land** from its 12 Sentinel-2 bands, the labels are counted in hardware, and the tile is
-dropped before it is stored when cloud + water cover at least 70% of it. Target platform: **PYNQ-Z2 (Zynq-7020)**.
+cloud, water or land, the labels are counted in hardware, and the tile is dropped before it is committed to
+storage when cloud + water cover at least 70% of it. Target platform: PYNQ-Z2 (Zynq-7020, XC7Z020-1CLG400C).
 
-## Status
+![System architecture](rtl_tile_gate/figures/system_architecture.png)
 
-| Stage | Status |
-|---|---|
-| Data-level study on real CloudSEN12 tiles (this repo) | **Done** |
-| Golden reference for hardware verification (200 tiles) | **Done** |
-| System architecture and per-tile flow | **Done** (see `figures/`) |
-| Classifier training, Brevitas QAT, FINN accelerator | Planned (implementation phase) |
-| Tile decision unit RTL, Vivado integration, board run | Planned (implementation phase) |
+## Repository
 
-## Key result (reference labels, i.e. an ideal classifier)
+| Part | What it is | Status |
+|---|---|---|
+| [`reference_model/`](reference_model) | Python reference model (Colab): CloudSEN12 expert cloud masks + ESA WorldCover water → per-pixel labels → 70% rule → expected keep/drop for 200 real tiles (golden reference) | Done |
+| [`rtl_tile_gate/`](rtl_tile_gate) | Verilog tile decision unit and commit/drop control, self-checking testbench, Vivado results | Done: verified and implemented |
+| Spectral classifier (Brevitas + FINN), DMA integration, compressor, board run | Next phase | Planned |
 
-200 tiles (13,107,200 pixels) from 50 CloudSEN12 high-quality patches, 47 distinct locations:
+```
+reference_model/
+  cloudsen12_tile_discard.ipynb   data pipeline: load labels, build 3-class maps, tile, decide, export
+  threshold_table.py              recomputes the discard table from results/tiles.csv
+  requirements.txt
+  results/  tiles.csv · golden_decisions.txt · labels_hex.zip · used_ids.csv · summary.txt
+  figures/  hist.png · demo_tiles.png
+rtl_tile_gate/
+  rtl/tile_gate.v                 the gate (design source)
+  sim/tb_tile_gate.v              self-checking testbench on the 200 real tiles
+  constraints/timing.xdc          100 MHz clock
+  results/  sim_log.txt · waveforms · utilization · timing summary
+  figures/  system_architecture.png · per_tile_flow.png
+```
+
+---
+
+## Part 1: Reference model
+
+200 tiles (13,107,200 pixels) from 50 CloudSEN12 high-quality patches (seed 42, 47 locations); each
+512 × 512 patch gives four 256 × 256 tiles.
+
+**Label rules (one 2-bit label per pixel)**
+- Cloud (2): CloudSEN12 thick or thin cloud (expert annotations)
+- Water (1): ESA WorldCover 2020 class 80 (permanent water), only where the pixel is not cloud
+- Land (0): everything else, including cloud shadow
+- Decision: discard if `cloud + water ≥ 45,876` (= ⌈0.70 × 65,536⌉)
+
+**Result (reference labels = ideal classifier)**
 
 | Threshold | Cloud-only rule | Cloud + water rule |
 |---|---|---|
@@ -27,49 +53,58 @@ dropped before it is stored when cloud + water cover at least 70% of it. Target 
 | **70%** | **27.5%** (55 tiles) | **33.0%** (66 tiles) |
 | 80% | 22.5% | 27.5% |
 
-Only 15 of the 200 tiles lie between 65% and 75%, where a classifier error could change the decision.
+Only 15 of 200 tiles lie between 65% and 75%, where a classifier error could change the decision.
 
-![Distribution]<img width="895" height="606" alt="image" src="https://github.com/user-attachments/assets/026b9d4e-0f85-4c18-a09c-94caab6a1838" />
+<img src="reference_model/figures/hist.png" width="48%"> <img src="reference_model/figures/demo_tiles.png" width="48%">
 
-![Example tiles] <img width="958" height="635" alt="image" src="https://github.com/user-attachments/assets/45cf3e8e-af50-4705-9a99-eff8727e57a4" />
+**Run:** open the notebook in Google Colab and run the cells in order (data is read remotely with `tacoreader`;
+only the label and land-cover layers are fetched). Locally: `python reference_model/threshold_table.py reference_model/results/tiles.csv`.
 
+---
 
-## Architecture
+## Part 2: RTL tile gate
 
-![Architecture]
-Per-tile flow: `figures/fig1b_flowchart.png`.
+**What it does.** One 2-bit label per clock (`in_valid`, `in_label`, `in_last`). Two 17-bit counters tally cloud
+and water (water only if `cfg_water_en = 1`). On the last pixel it compares cloud + water (including that pixel)
+with `cfg_thresh`, then on the next clock edge latches `decision`, pulses `done` and either `commit` (KEEP: flip
+`buf_sel` A↔B) or `drop` (DISCARD: buffer reused), and clears the counters for the next tile.
 
-## Repository layout
+**Verification.** `tb_tile_gate.v` streams all 200 real tiles back to back at one label per clock and checks every
+decision and count against `golden_decisions.txt` and counts recomputed from the label files.
 
-```
-notebooks/cloudsen12_tile_discard.ipynb   data pipeline: load labels, build 3-class maps, tile, decide, export
-results/tiles.csv                         per tile: patch ID, quadrant, cloud/water/land counts, decisions
-results/golden_decisions.txt              one bit per tile (1 = discard), cloud + water rule, θ = 70%
-results/labels_hex.zip                    200 files tile_XXX.hex: 65,536 labels each, raster order,
-                                          one hex digit per line (0 land, 1 water, 2 cloud) for $readmemh
-results/used_ids.csv                      the 50 CloudSEN12 patch IDs used (seed 42)
-results/summary.txt                       summary printed by the notebook
-scripts/threshold_table.py                recomputes the table above from tiles.csv
-figures/                                  architecture, flowchart and result figures
-```
+| Test | Result |
+|---|---|
+| T1/T2: joint rule, 200 tiles, decisions and counts | 200/200 match, 66 dropped |
+| T3: cloud-only rule (`cfg_water_en = 0`) | 55 dropped (27.5%) |
+| T4: threshold edge | 45,876 → DROP, 45,875 → KEEP |
+| T5: tiles back to back, no gaps | pass |
 
-## How to reproduce
+**Implementation (Vivado, XC7Z020-1CLG400C, out-of-context, 100 MHz)**
 
-1. Open `notebooks/cloudsen12_tile_discard.ipynb` in Google Colab (File → Upload notebook).
-2. Run the cells in order. Cell 0 installs the dependencies (`requirements.txt`).
-   Data is read remotely from Hugging Face with `tacoreader`; only label layers are downloaded.
-3. Outputs are written to `/content/out/` and zipped as `out.zip`.
-4. Locally: `python scripts/threshold_table.py results/tiles.csv`
+| Metric | Value |
+|---|---|
+| LUTs (post-synthesis) | 48 (0.09%) |
+| Flip-flops | 89 (0.08%) |
+| WNS / WHS | +2.099 ns / +0.142 ns, all constraints met |
+| Decision latency | 1 clock after the last pixel |
 
-## Label rules
+| Tile 0: 60.2% cloud → KEEP | Tile 2: 79.9% cloud → DROP |
+|---|---|
+| ![keep](rtl_tile_gate/results/waveform_tile0_keep.png) | ![drop](rtl_tile_gate/results/waveform_tile2_drop.png) |
 
-- **Cloud (2):** CloudSEN12 thick or thin cloud (expert annotations).
-- **Water (1):** ESA WorldCover 2020 class 80 (permanent water bodies), only where the pixel is not cloud.
-- **Land (0):** everything else, including cloud shadow. Patch padding (509 → 512) is counted as land.
-- **Decision:** discard if `cloud + water ≥ 45,876` (= ⌈0.70 × 65,536⌉).
+**Run the simulation (Vivado)**
+1. Add `rtl/tile_gate.v` as a design source and `sim/tb_tile_gate.v` as a simulation source.
+2. Unzip `reference_model/results/labels_hex.zip`; set `DATA_DIR` and `GOLD_FILE` at the top of the testbench
+   to the `labels` folder and `golden_decisions.txt` (forward slashes).
+3. Run Behavioral Simulation, then `run all` in the Tcl console. Expected last line: `PASS: all tests passed (T1-T5)`.
+
+For synthesis, add `constraints/timing.xdc`, set `tile_gate` as top and add `-mode out_of_context` to the
+synthesis options.
+
+---
 
 ## Data sources and licences
 
-- CloudSEN12 (Aybar et al., Sci. Data 2022), released under CC BY-NC-SA 4.0. The label files in `results/`
-  are derived from it and are shared under the same licence, for non-commercial research use.
-- ESA WorldCover 10 m 2020 v100 (Zanaga et al., 2021).
+- CloudSEN12 (Aybar et al., Sci. Data 2022), CC BY-NC-SA 4.0. Label files in `reference_model/results/` are
+  derived from it and shared under the same licence for non-commercial research use.
+- ESA WorldCover 10 m 2020 v100 (Zanaga et al., 2021), CC BY 4.0.
